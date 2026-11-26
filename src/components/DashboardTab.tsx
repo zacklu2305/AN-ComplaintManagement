@@ -31,6 +31,25 @@ import {
 } from '../utils/dataProcessing';
 import { ExportPptxButton } from './ExportPptxButton';
 
+// ============================================================================
+// SAFETY SWITCH — Wood Finishes Chart 3 ("Ages of Open Case in Days")
+// When true: matches Excel pivot columns (1~10, 11~20, 21~30, 31~60, 60+, Case Closed)
+//            and hides empty columns on Wood Finishes only.
+// When false: Wood Finishes Chart 3 behaves identically to the previous version.
+// ============================================================================
+export const AGING_CHART_MATCH_EXCEL = true;
+
+const FINISHES_CASE_CLOSED_BUCKET = 'Case Closed' as const;
+const FINISHES_AGING_BUCKETS_EXCEL = [
+  ...AGING_BUCKETS,
+  FINISHES_CASE_CLOSED_BUCKET,
+] as const;
+
+function getFinishesExcelAgingBucket(row: ProcessedRow): string {
+  if (row.isClosed) return FINISHES_CASE_CLOSED_BUCKET;
+  return row.agingBucket;
+}
+
 interface DashboardTabProps {
   segmentKey: 'Finishes' | 'Adhesives';
   allRows: ProcessedRow[];
@@ -440,6 +459,92 @@ export function computeAdhesivesChart2Data(
 }
 
 export type AdhesivesChart2Data = ReturnType<typeof computeAdhesivesChart2Data>;
+
+// Wood Finishes Chart 3 ("Ages of Open Case in Days") Excel-matching column builder
+// Used ONLY on Wood Finishes when AGING_CHART_MATCH_EXCEL === true; Wood Adhesives is untouched.
+export function computeFinishesChart3ExcelData(
+  chart3Rows: ProcessedRow[],
+  selectedAgingBuckets: string[]
+) {
+  const candidateBuckets =
+    selectedAgingBuckets.length > 0
+      ? FINISHES_AGING_BUCKETS_EXCEL.filter((b) =>
+          selectedAgingBuckets.includes(b)
+        )
+      : [...FINISHES_AGING_BUCKETS_EXCEL];
+
+  const seriesPresent = new Set<string>();
+  const bucketMap = new Map<string, Map<string, Set<string>>>();
+  for (const b of candidateBuckets) {
+    bucketMap.set(b, new Map());
+  }
+
+  for (const r of chart3Rows) {
+    const bucket = getFinishesExcelAgingBucket(r);
+    const regMap = bucketMap.get(bucket);
+    if (!regMap) continue;
+    const seriesKey = displayOrBlank(r.region);
+    seriesPresent.add(seriesKey);
+
+    let caseSet = regMap.get(seriesKey);
+    if (!caseSet) {
+      caseSet = new Set();
+      regMap.set(seriesKey, caseSet);
+    }
+    caseSet.add(r.caseNo || `__row_${r.rowIndex}`);
+  }
+
+  const seriesList = sortRegions(Array.from(seriesPresent));
+
+  // Keep only columns with at least one distinct case after current filters
+  const nonEmptyBuckets = candidateBuckets.filter((bucket) => {
+    const sMap = bucketMap.get(bucket);
+    if (!sMap) return false;
+    for (const s of seriesList) {
+      if ((sMap.get(s)?.size ?? 0) > 0) return true;
+    }
+    return false;
+  });
+
+  let grandTotalOpen = 0;
+  const countArraysBySeries: Record<string, number[]> = {};
+  for (const s of seriesList) countArraysBySeries[s] = [];
+  const totalsCount: number[] = [];
+
+  const data = nonEmptyBuckets.map((bucket) => {
+    const sMap = bucketMap.get(bucket)!;
+    const datum: Record<string, string | number> = { label: bucket };
+
+    let bucketTotal = 0;
+    const counts: Record<string, number> = {};
+    for (const s of seriesList) {
+      const cnt = sMap.get(s)?.size ?? 0;
+      counts[s] = cnt;
+      bucketTotal += cnt;
+    }
+
+    grandTotalOpen += bucketTotal;
+    totalsCount.push(bucketTotal);
+
+    for (const s of seriesList) {
+      const cnt = counts[s];
+      countArraysBySeries[s].push(cnt);
+      datum[`__cnt_${s}`] = cnt;
+      datum[s] =
+        bucketTotal > 0 ? Number(((cnt / bucketTotal) * 100).toFixed(2)) : 0;
+    }
+
+    return datum;
+  });
+
+  return {
+    data,
+    seriesList,
+    grandTotalOpen,
+    countArraysBySeries,
+    totalsCount,
+  };
+}
 
 interface CustomTooltipPayloadItem {
   name?: string;
@@ -978,11 +1083,14 @@ export function DashboardTab({
         label: m,
       })),
       regionChips: regions.map((reg) => ({ value: reg, label: reg })),
-      agingChips: AGING_BUCKETS.map((b) => ({ value: b, label: b })),
+      agingChips: (isFinishes && AGING_CHART_MATCH_EXCEL
+        ? FINISHES_AGING_BUCKETS_EXCEL
+        : AGING_BUCKETS
+      ).map((b) => ({ value: b, label: b })),
       regions,
       countries,
     };
-  }, [segmentRows, datasetLatestYear]);
+  }, [segmentRows, datasetLatestYear, isFinishes]);
 
   const defaultYearSelection = useMemo(
     () =>
@@ -1057,10 +1165,21 @@ export function DashboardTab({
     });
   }, [segmentRows, slicers.years, slicers.months, slicers.regions, isFinishes]);
 
-  // Rows filtered for Chart 3: Year + Month (+ Region on Finishes) + Aging Date, not-closed, Aging >= 1
+  // Rows filtered for Chart 3: Year + Month (+ Region on Finishes) + Aging Date
+  // Wood Finishes (AGING_CHART_MATCH_EXCEL = true): includes Closed cases under "Case Closed"
+  // Wood Adhesives / fallback: not-closed, Aging >= 1 (unchanged)
   const chart3Rows = useMemo(() => {
     const agingSet =
       slicers.agingBuckets.length > 0 ? new Set(slicers.agingBuckets) : null;
+
+    if (isFinishes && AGING_CHART_MATCH_EXCEL) {
+      return charts12Rows.filter((r) => {
+        const bucket = getFinishesExcelAgingBucket(r);
+        if (!bucket) return false; // Not-closed with Aging <= 0 excluded
+        if (agingSet && !agingSet.has(bucket)) return false;
+        return true;
+      });
+    }
 
     return charts12Rows.filter((r) => {
       if (r.isClosed) return false;
@@ -1068,7 +1187,7 @@ export function DashboardTab({
       if (agingSet && !agingSet.has(r.agingBucket)) return false;
       return true;
     });
-  }, [charts12Rows, slicers.agingBuckets]);
+  }, [charts12Rows, slicers.agingBuckets, isFinishes]);
 
   // Rows filtered for Settlement by type Table:
   // Finishes: Year + Region (NOT Month, NOT Aging Date)
@@ -1409,6 +1528,20 @@ export function DashboardTab({
   //   normal stacked columns, X = aging bucket, stacks = Country, count inside segments
   // ============================================================================
   const chart3 = useMemo(() => {
+    if (isFinishes && AGING_CHART_MATCH_EXCEL) {
+      try {
+        return computeFinishesChart3ExcelData(chart3Rows, slicers.agingBuckets);
+      } catch {
+        return {
+          data: [],
+          seriesList: [],
+          grandTotalOpen: 0,
+          countArraysBySeries: {},
+          totalsCount: [],
+        };
+      }
+    }
+
     const activeBuckets =
       slicers.agingBuckets.length > 0
         ? AGING_BUCKETS.filter((b) => slicers.agingBuckets.includes(b))
