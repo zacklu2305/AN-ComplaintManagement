@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import { createPortal } from 'react-dom';
 import {
   Bar,
   BarChart,
@@ -29,6 +37,18 @@ import {
   formatMonthAxisLabel,
   formatPercent,
 } from '../utils/dataProcessing';
+import {
+  SETTLEMENT_NOTE_HOVER,
+  SETTLEMENT_SD_ENABLED,
+  SETTLEMENT_SHOW_NONE,
+  SETTLEMENT_TYPE_DEFINITIONS,
+  getAdhesivesChart2TypeOrder,
+  getFinishesChart2ColorMap,
+  getFinishesChart2StackOrder,
+  getFinishesChart2TableOrder,
+  getSettlementTypeMeaning,
+  isKnownSettlementType,
+} from '../utils/settlementTypes';
 import { ExportPptxButton } from './ExportPptxButton';
 
 // ============================================================================
@@ -98,20 +118,14 @@ function sortSettlementTypes(values: string[]): string[] {
 
 // Wood Finishes Chart 2 ("Settled Claim in CRM YTD (EUR)") Excel-style config
 // Used ONLY by Wood Finishes Chart 2; Wood Adhesives Chart 2 is untouched.
-const FINISHES_CHART2_STACK_ORDER = ['CR', 'FD', 'None', 'ZZRE'] as const;
-const FINISHES_CHART2_TABLE_ORDER = ['ZZRE', 'None', 'FD', 'CR'] as const;
-const FINISHES_CHART2_COLORS: Record<string, string> = {
-  CR: '#005192',
-  FD: '#E0457A',
-  ZZRE: '#542C97',
-  None: '#008BC5',
-};
+const FINISHES_CHART2_COLORS: Record<string, string> = getFinishesChart2ColorMap();
 const FINISHES_CHART2_Y_AXIS_WIDTH = 76;
 const FINISHES_CHART2_MIN_COL_WIDTH = 56;
 
 export function computeFinishesChart2Data(
   charts12Rows: ProcessedRow[],
-  isMultiYear: boolean
+  isMultiYear: boolean,
+  sdEnabled: boolean = SETTLEMENT_SD_ENABLED
 ) {
   const typesPresent = new Set<string>();
   let hasNonZeroNone = false;
@@ -128,6 +142,7 @@ export function computeFinishesChart2Data(
 
     const groupName = displayOrBlank(r.region);
     const sType = trimmedType === '' ? 'None' : trimmedType;
+    if (!SETTLEMENT_SHOW_NONE && sType === 'None') continue;
     typesPresent.add(sType);
 
     const comboKey = `${r.createdYear}-${String(r.createdMonth).padStart(2, '0')}::${groupName}`;
@@ -158,15 +173,20 @@ export function computeFinishesChart2Data(
     }
   }
 
-  const types = FINISHES_CHART2_STACK_ORDER.filter((t) =>
-    t === 'None' ? hasNonZeroNone : typesPresent.has(t)
-  );
-  const tableTypes = FINISHES_CHART2_TABLE_ORDER.filter((t) =>
-    types.includes(t)
-  );
+  const stackOrder = getFinishesChart2StackOrder(sdEnabled, SETTLEMENT_SHOW_NONE);
+  const tableOrder = getFinishesChart2TableOrder(sdEnabled, SETTLEMENT_SHOW_NONE);
+  const types = stackOrder.filter((t) => {
+    if (t === 'None') return hasNonZeroNone;
+    if (!typesPresent.has(t)) return false;
+    if (sdEnabled) {
+      return entries.some((e) => Math.abs(e.byType.get(t) ?? 0) > 0.0001);
+    }
+    return true;
+  });
+  const tableTypes = tableOrder.filter((t) => types.includes(t));
 
   const colorMap = new Map<string, string>(
-    Object.entries(FINISHES_CHART2_COLORS)
+    Object.entries(getFinishesChart2ColorMap(sdEnabled))
   );
 
   const topSeriesByIndex: string[] = [];
@@ -263,7 +283,6 @@ export type FinishesChart2Data = ReturnType<typeof computeFinishesChart2Data>;
 
 // Wood Adhesives Chart 2 ("Settled Claim in CRM YTD (EUR)") Excel-style config
 // Used ONLY by Wood Adhesives Chart 2; Wood Finishes Chart 2 is untouched.
-const ADHESIVES_CHART2_TYPE_ORDER = ['CR', 'FD', 'None', 'ZZRE'] as const;
 const ADHESIVES_CHART2_Y_AXIS_WIDTH = 150;
 const ADHESIVES_CHART2_MIN_COL_WIDTH = 56;
 
@@ -282,7 +301,8 @@ function getAdhesivesChart2Color(index: number): string {
 
 function compareAdhesivesSeriesMeta(
   a: { country: string; sType: string },
-  b: { country: string; sType: string }
+  b: { country: string; sType: string },
+  typeOrder: readonly string[]
 ): number {
   const blank = UI_TEXT.app.blankValue;
   if (a.country !== b.country) {
@@ -290,12 +310,8 @@ function compareAdhesivesSeriesMeta(
     if (b.country === blank) return -1;
     return a.country.localeCompare(b.country);
   }
-  const ia = ADHESIVES_CHART2_TYPE_ORDER.indexOf(
-    a.sType as (typeof ADHESIVES_CHART2_TYPE_ORDER)[number]
-  );
-  const ib = ADHESIVES_CHART2_TYPE_ORDER.indexOf(
-    b.sType as (typeof ADHESIVES_CHART2_TYPE_ORDER)[number]
-  );
+  const ia = typeOrder.indexOf(a.sType);
+  const ib = typeOrder.indexOf(b.sType);
   if (ia !== -1 && ib !== -1) return ia - ib;
   if (ia !== -1) return -1;
   if (ib !== -1) return 1;
@@ -304,8 +320,11 @@ function compareAdhesivesSeriesMeta(
 
 export function computeAdhesivesChart2Data(
   charts12Rows: ProcessedRow[],
-  allSegmentRows: ProcessedRow[]
+  allSegmentRows: ProcessedRow[],
+  sdEnabled: boolean = SETTLEMENT_SD_ENABLED
 ) {
+  const typeOrder = getAdhesivesChart2TypeOrder(sdEnabled, SETTLEMENT_SHOW_NONE);
+
   // 1. Build fixed color map from ALL Wood Adhesives rows (ignoring slicers, still excluding
   //    Cameroon, Australia, New Zealand via segmentRows) so colors never shift when sliced.
   const allSeriesMeta = new Map<string, { country: string; sType: string }>();
@@ -316,6 +335,7 @@ export function computeAdhesivesChart2Data(
 
     const country = displayOrBlank(r.country);
     const sType = trimmedType === '' ? 'None' : trimmedType;
+    if (!SETTLEMENT_SHOW_NONE && sType === 'None') continue;
     const seriesKey = `${country} - ${sType}`;
     if (!allSeriesMeta.has(seriesKey)) {
       allSeriesMeta.set(seriesKey, { country, sType });
@@ -323,7 +343,7 @@ export function computeAdhesivesChart2Data(
   }
 
   const allSeriesOrdered = Array.from(allSeriesMeta.entries())
-    .sort(([, a], [, b]) => compareAdhesivesSeriesMeta(a, b))
+    .sort(([, a], [, b]) => compareAdhesivesSeriesMeta(a, b, typeOrder))
     .map(([key]) => key);
 
   const colorMap = new Map<string, string>();
@@ -345,6 +365,7 @@ export function computeAdhesivesChart2Data(
 
     const country = displayOrBlank(r.country);
     const sType = trimmedType === '' ? 'None' : trimmedType;
+    if (!SETTLEMENT_SHOW_NONE && sType === 'None') continue;
     const seriesKey = `${country} - ${sType}`;
     if (!presentMeta.has(seriesKey)) {
       presentMeta.set(seriesKey, { country, sType });
@@ -378,7 +399,7 @@ export function computeAdhesivesChart2Data(
         (e) => Math.abs(e.bySeries.get(seriesKey) ?? 0) > 0.0001
       )
     )
-    .sort(([, a], [, b]) => compareAdhesivesSeriesMeta(a, b))
+    .sort(([, a], [, b]) => compareAdhesivesSeriesMeta(a, b, typeOrder))
     .map(([key]) => key);
 
   // Keep only month columns that have non-zero settlement data
@@ -744,6 +765,215 @@ function StackedBarSegmentShape({
   return <path d={d} fill={fill} />;
 }
 
+interface SettlementTooltipAnchorProps {
+  triggerType: 'info' | 'code';
+  label: ReactNode;
+  ariaLabel?: string;
+  tooltipContent: ReactNode;
+}
+
+function SettlementTooltipAnchor({
+  triggerType,
+  label,
+  ariaLabel,
+  tooltipContent,
+}: SettlementTooltipAnchorProps) {
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const [coords, setCoords] = useState<{ top: number; left: number } | null>(
+    null
+  );
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
+  const wasPinnedOnPointerDownRef = useRef(false);
+
+  const isOpen = hovered || focused || pinned;
+
+  const updatePosition = () => {
+    const triggerEl = triggerRef.current;
+    const tipEl = tooltipRef.current;
+    if (!triggerEl || !tipEl || typeof window === 'undefined') return;
+    const anchor = triggerEl.getBoundingClientRect();
+    const tip = tipEl.getBoundingClientRect();
+    const pad = 12;
+    const gap = 8;
+
+    let top = anchor.bottom + gap;
+    if (top + tip.height > window.innerHeight - pad) {
+      top = anchor.top - tip.height - gap;
+    }
+    top = Math.max(pad, Math.min(top, window.innerHeight - tip.height - pad));
+
+    let left = anchor.left + anchor.width / 2 - tip.width / 2;
+    left = Math.max(pad, Math.min(left, window.innerWidth - tip.width - pad));
+
+    setCoords({ top, left });
+  };
+
+  useLayoutEffect(() => {
+    if (!isOpen) {
+      setCoords(null);
+      return;
+    }
+    updatePosition();
+  }, [isOpen, tooltipContent]);
+
+  useEffect(() => {
+    if (!isOpen || typeof document === 'undefined') return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (
+        triggerRef.current &&
+        e.target instanceof Node &&
+        triggerRef.current.contains(e.target)
+      ) {
+        return;
+      }
+      setPinned(false);
+      setHovered(false);
+      setFocused(false);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPinned(false);
+        setHovered(false);
+        setFocused(false);
+      }
+    };
+    const handleViewportChange = () => {
+      updatePosition();
+    };
+
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('scroll', handleViewportChange, true);
+    window.addEventListener('resize', handleViewportChange);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('scroll', handleViewportChange, true);
+      window.removeEventListener('resize', handleViewportChange);
+    };
+  }, [isOpen]);
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-label={ariaLabel}
+        aria-expanded={isOpen}
+        onPointerDown={() => {
+          wasPinnedOnPointerDownRef.current = pinned;
+        }}
+        onClick={(e) => {
+          e.stopPropagation();
+          setPinned(!wasPinnedOnPointerDownRef.current);
+        }}
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+        className={
+          triggerType === 'info'
+            ? 'settlement-info-btn'
+            : 'settlement-code-trigger'
+        }
+      >
+        {label}
+      </button>
+      {isOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={tooltipRef}
+            role="tooltip"
+            className="settlement-note-tooltip"
+            style={
+              coords
+                ? { top: `${coords.top}px`, left: `${coords.left}px` }
+                : { top: '-9999px', left: '-9999px', opacity: 0 }
+            }
+          >
+            {tooltipContent}
+          </div>,
+          document.body
+        )}
+    </>
+  );
+}
+
+function SettlementAllTypesInfoMark({
+  showColorSquares,
+}: {
+  showColorSquares: boolean;
+}) {
+  if (!SETTLEMENT_NOTE_HOVER) return null;
+  return (
+    <SettlementTooltipAnchor
+      triggerType="info"
+      label="i"
+      ariaLabel="Settlement type meanings"
+      tooltipContent={
+        <div className="settlement-note-list">
+          {SETTLEMENT_TYPE_DEFINITIONS.map((item) => (
+            <div key={item.code} className="settlement-note-row">
+              {showColorSquares && (
+                <span
+                  className="settlement-note-swatch"
+                  style={{ backgroundColor: item.color }}
+                />
+              )}
+              <span>
+                <span className="settlement-note-code">{item.code}</span>:{' '}
+                {item.meaning}
+              </span>
+            </div>
+          ))}
+        </div>
+      }
+    />
+  );
+}
+
+function SettlementCodeTrigger({ code }: { code: string }) {
+  if (!SETTLEMENT_NOTE_HOVER) return <>{code}</>;
+  const meaning = getSettlementTypeMeaning(code);
+  if (!meaning) return <>{code}</>;
+  return (
+    <SettlementTooltipAnchor
+      triggerType="code"
+      label={code}
+      tooltipContent={
+        <span>
+          <span className="settlement-note-code">{code}</span>: {meaning}
+        </span>
+      }
+    />
+  );
+}
+
+function renderDataTableSeriesLabel(series: string): ReactNode {
+  if (!SETTLEMENT_NOTE_HOVER) return series;
+  if (isKnownSettlementType(series)) {
+    return <SettlementCodeTrigger code={series} />;
+  }
+  const sepIdx = series.lastIndexOf(' - ');
+  if (sepIdx !== -1) {
+    const prefix = series.slice(0, sepIdx + 3);
+    const typePart = series.slice(sepIdx + 3);
+    if (isKnownSettlementType(typePart)) {
+      return (
+        <>
+          {prefix}
+          <SettlementCodeTrigger code={typePart} />
+        </>
+      );
+    }
+  }
+  return series;
+}
+
 interface SettledClaimExcelChartProps {
   data: Record<string, string | number>[];
   columnKeys: string[];
@@ -949,7 +1179,9 @@ function SettledClaimExcelChart({
                         backgroundColor: getSeriesColor(series),
                       }}
                     />
-                    <span className="truncate">{series}</span>
+                    <span className="truncate">
+                      {renderDataTableSeriesLabel(series)}
+                    </span>
                   </span>
                 </th>
                 {columnKeys.map((colKey, idx) => {
@@ -1365,25 +1597,83 @@ export function DashboardTab({
   // stack bottom-to-top CR, FD, None, ZZRE; 3-level horizontal axis (Region / Month / Year);
   // aligned data table underneath (ZZRE, None, FD, CR).
   // ============================================================================
-  const chart2FinishesExcel = useMemo(
-    () =>
-      isFinishes ? computeFinishesChart2Data(charts12Rows, isMultiYear) : null,
-    [charts12Rows, isFinishes, isMultiYear]
-  );
+  const chart2FinishesResult = useMemo(() => {
+    if (!isFinishes) {
+      return {
+        data: null as FinishesChart2Data | null,
+        warning: null as string | null,
+      };
+    }
+    try {
+      return {
+        data: computeFinishesChart2Data(
+          charts12Rows,
+          isMultiYear,
+          SETTLEMENT_SD_ENABLED
+        ),
+        warning: null as string | null,
+      };
+    } catch (err) {
+      const reason =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'unable to include SD';
+      try {
+        return {
+          data: computeFinishesChart2Data(charts12Rows, isMultiYear, false),
+          warning: `Settlement note skipped: ${reason}`,
+        };
+      } catch {
+        return {
+          data: null as FinishesChart2Data | null,
+          warning: `Settlement note skipped: ${reason}`,
+        };
+      }
+    }
+  }, [charts12Rows, isFinishes, isMultiYear]);
+  const chart2FinishesExcel = chart2FinishesResult.data;
 
   // ============================================================================
   // CHART 2 (Wood Adhesives ONLY): "Settled Claim in CRM YTD (EUR)"
   // Matches Excel chart: monthly columns, 2-level horizontal axis (Month / Year),
-  // stacks = "Country - Type" (Countries alphabetical, types CR, FD, None, ZZRE),
+  // stacks = "Country - Type" (Countries alphabetical, types CR, FD, None, ZZRE, SD),
   // fixed 3-tier color map from all Adhesives rows, aligned 150px data table underneath.
   // ============================================================================
-  const chart2AdhesivesExcel = useMemo(
-    () =>
-      !isFinishes
-        ? computeAdhesivesChart2Data(charts12Rows, segmentRows)
-        : null,
-    [charts12Rows, segmentRows, isFinishes]
-  );
+  const chart2AdhesivesResult = useMemo(() => {
+    if (isFinishes) {
+      return {
+        data: null as AdhesivesChart2Data | null,
+        warning: null as string | null,
+      };
+    }
+    try {
+      return {
+        data: computeAdhesivesChart2Data(
+          charts12Rows,
+          segmentRows,
+          SETTLEMENT_SD_ENABLED
+        ),
+        warning: null as string | null,
+      };
+    } catch (err) {
+      const reason =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'unable to include SD';
+      try {
+        return {
+          data: computeAdhesivesChart2Data(charts12Rows, segmentRows, false),
+          warning: `Settlement note skipped: ${reason}`,
+        };
+      } catch {
+        return {
+          data: null as AdhesivesChart2Data | null,
+          warning: `Settlement note skipped: ${reason}`,
+        };
+      }
+    }
+  }, [charts12Rows, segmentRows, isFinishes]);
+  const chart2AdhesivesExcel = chart2AdhesivesResult.data;
 
   // ============================================================================
   // CHART 2 (Wood Adhesives): YTD Settled Claim (UNTOUCHED)
@@ -1726,6 +2016,9 @@ export function DashboardTab({
         charts12Rows={charts12Rows}
         chart3Rows={chart3Rows}
         availableYears={slicerOptions.years}
+        externalWarning={
+          chart2FinishesResult.warning ?? chart2AdhesivesResult.warning
+        }
       />
 
       {/* Slicers Area */}
@@ -1943,8 +2236,9 @@ export function DashboardTab({
           } glass-panel p-6`}
         >
           <div className="mb-5 flex flex-wrap items-baseline justify-between gap-2">
-            <h2 className="text-[15px] font-semibold text-[#1d1d1f] tracking-[-0.01em]">
-              {UI_TEXT.charts.settledClaimFinishesTitle}
+            <h2 className="text-[15px] font-semibold text-[#1d1d1f] tracking-[-0.01em] inline-flex items-center gap-1.5">
+              <span>{UI_TEXT.charts.settledClaimFinishesTitle}</span>
+              <SettlementAllTypesInfoMark showColorSquares={true} />
             </h2>
           </div>
 
@@ -2346,8 +2640,9 @@ export function DashboardTab({
 
       {/* Table: Settlement by type */}
       <section className="glass-panel p-6">
-        <h2 className="mb-4 text-[15px] font-semibold text-[#1d1d1f] tracking-[-0.01em]">
-          {UI_TEXT.settlementTable.title}
+        <h2 className="mb-4 text-[15px] font-semibold text-[#1d1d1f] tracking-[-0.01em] inline-flex items-center gap-1.5">
+          <span>{UI_TEXT.settlementTable.title}</span>
+          <SettlementAllTypesInfoMark showColorSquares={false} />
         </h2>
 
         {settlementTable.yearGroups.length === 0 ||
@@ -2368,7 +2663,7 @@ export function DashboardTab({
                       key={sType}
                       className="px-4 py-3 text-right text-[11px] font-medium uppercase tracking-[0.04em] text-[#86868b] whitespace-nowrap"
                     >
-                      {sType}
+                      <SettlementCodeTrigger code={sType} />
                     </th>
                   ))}
                   <th className="px-4 py-3 text-right text-[11px] font-semibold uppercase tracking-[0.04em] text-[#1d1d1f] whitespace-nowrap">

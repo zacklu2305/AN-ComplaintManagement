@@ -6,7 +6,11 @@ import {
   type ExportDashboardPptxParams,
 } from '../utils/pptxExport';
 
-export function ExportPptxButton(props: ExportDashboardPptxParams) {
+export type ExportPptxButtonProps = ExportDashboardPptxParams & {
+  externalWarning?: string | null;
+};
+
+export function ExportPptxButton(props: ExportPptxButtonProps) {
   const [exporting, setExporting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -34,12 +38,14 @@ export function ExportPptxButton(props: ExportDashboardPptxParams) {
     }
   };
 
+  const displayedWarning = errorMsg || props.externalWarning || null;
+
   return (
     <div className="flex justify-end">
       <div className="glass-translate-wrap">
-        {errorMsg && (
+        {displayedWarning && (
           <span role="alert" className="text-[12px] text-[#ff3b30]">
-            {errorMsg}
+            {displayedWarning}
           </span>
         )}
         <button

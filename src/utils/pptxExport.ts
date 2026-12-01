@@ -11,6 +11,12 @@ import {
   insertSummarySlideIfEnabled,
   type SummarySlideInsertResult,
 } from './pptxSummarySlide';
+import {
+  SETTLEMENT_NOTE_PPTX,
+  SETTLEMENT_SD_ENABLED,
+  buildSettlementNotePptxRuns,
+  getFinishesChart2ColorMap,
+} from './settlementTypes';
 
 // ============================================================================
 // SAFETY SWITCHES
@@ -34,12 +40,11 @@ const FOOTER_TEXT = 'AkzoNobel Wood Coatings Asia';
 const NO_DATA_TEXT = 'No data for the current selection';
 
 // Exact fixed colors for Wood Finishes Chart 2 ("Settled Claim in CRM YTD (EUR)")
-const FINISHES_CHART2_PPTX_COLORS: Record<string, string> = {
-  CR: '005192',
-  FD: 'E0457A',
-  ZZRE: '542C97',
-  None: '008BC5',
-};
+const FINISHES_CHART2_PPTX_COLORS: Record<string, string> = Object.fromEntries(
+  Object.entries(getFinishesChart2ColorMap(SETTLEMENT_SD_ENABLED)).map(
+    ([code, hex]) => [code, hex.replace(/^#/, '').toUpperCase()]
+  )
+);
 
 const SETTLED_CLAIM_EXCEL_NUMBER_FORMAT = '#,##0;-#,##0;;';
 
@@ -308,6 +313,7 @@ export async function exportDashboardToPptx(
   pptx.title = `Complaint Management - ${tabTitle}`;
 
   let hasSlide3ExcelChart = false;
+  let settlementWarning: string | undefined;
 
   type Slide = ReturnType<typeof pptx.addSlide>;
 
@@ -596,7 +602,7 @@ export async function exportDashboardToPptx(
         );
       }
 
-      const activeTypes =
+      let activeTypes =
         finishesData.data.length > 0
           ? finishesData.types.filter((sType) =>
               finishesData.data.some(
@@ -605,7 +611,7 @@ export async function exportDashboardToPptx(
             )
           : [];
 
-      if (finishesData.data.length > 0 && activeTypes.length > 0) {
+      const buildFinishesChartSeries = (typesList: string[]) => {
         const { data, entries } = finishesData;
         const labels = entries.map((entry) => {
           const mShort = MONTH_LABELS[entry.month - 1];
@@ -617,22 +623,57 @@ export async function exportDashboardToPptx(
           return `${mShort} ${entry.year}\n${entry.groupName}`;
         });
 
-        const seriesData = activeTypes.map((sType) => ({
+        const seriesData = typesList.map((sType) => ({
           name: sType,
           labels,
           values: data.map((d) => Number(d[sType] ?? 0)),
         }));
-        const chartColors = activeTypes.map((sType) => {
+        const chartColors = typesList.map((sType) => {
           const fixedHex = FINISHES_CHART2_PPTX_COLORS[sType];
           if (!fixedHex) {
             throw new Error(
-              `Unexpected settlement type "${sType}" in Wood Finishes Chart 2. Export stopped.`
+              `Unexpected settlement type "${sType}" in Wood Finishes Chart 2.`
             );
           }
           return fixedHex;
         });
+        return { seriesData, chartColors, colCount: labels.length };
+      };
 
-        addSettledClaimExcelChart(seriesData, chartColors, labels.length);
+      if (finishesData.data.length > 0 && activeTypes.length > 0) {
+        let built: {
+          seriesData: { name: string; labels: string[]; values: number[] }[];
+          chartColors: string[];
+          colCount: number;
+        } | null = null;
+
+        try {
+          built = buildFinishesChartSeries(activeTypes);
+        } catch (err) {
+          if (SETTLEMENT_SD_ENABLED && activeTypes.includes('SD')) {
+            const reason =
+              err instanceof Error && err.message.trim()
+                ? err.message.trim()
+                : 'unable to include SD';
+            settlementWarning = `Settlement note skipped: ${reason}`;
+            activeTypes = activeTypes.filter((t) => t !== 'SD');
+            if (activeTypes.length > 0) {
+              built = buildFinishesChartSeries(activeTypes);
+            }
+          } else {
+            throw err;
+          }
+        }
+
+        if (built) {
+          addSettledClaimExcelChart(
+            built.seriesData,
+            built.chartColors,
+            built.colCount
+          );
+        } else {
+          addNoDataMessage(slide);
+        }
       } else {
         addNoDataMessage(slide);
       }
@@ -1079,6 +1120,41 @@ export async function exportDashboardToPptx(
         rowH,
         border: thinBorder,
       });
+
+      if (SETTLEMENT_NOTE_PPTX) {
+        try {
+          const tableBottomY = 1.05 + rows.length * rowH;
+          const noteY = tableBottomY + 0.15;
+          const footerSafeBottom = 7.03;
+          const availableH = footerSafeBottom - noteY;
+          if (availableH < 0.18) {
+            throw new Error('not enough room under table');
+          }
+          const noteFontSize = availableH >= 0.22 ? 11 : 10;
+          const noteH = availableH >= 0.22 ? 0.22 : availableH;
+          slide.addText(buildSettlementNotePptxRuns(), {
+            x: 0.6,
+            y: noteY,
+            w: 12.13,
+            h: noteH,
+            fontFace: 'Arial',
+            fontSize: noteFontSize,
+            color: '3A3A3C',
+            align: 'left',
+            valign: 'top',
+            margin: 0,
+            wrap: true,
+          });
+        } catch (err) {
+          const reason =
+            err instanceof Error && err.message.trim()
+              ? err.message.trim()
+              : 'note placement error';
+          settlementWarning = settlementWarning
+            ? `${settlementWarning} | Settlement note skipped: ${reason}`
+            : `Settlement note skipped: ${reason}`;
+        }
+      }
     }
   }
 
@@ -1156,7 +1232,8 @@ export async function exportDashboardToPptx(
   }
 
   // Post-process 3: ensure every <p:cNvPr id="..."> on each slide has a unique ID
-  // (fixes pptxgenjs@4.0.1's addTable emitting colliding shape IDs on slides with headers/footers).
+  // (fixes pptxgenjs@4.0.1's addTable emitting colliding shape IDs on slides with headers/footers),
+  // and strip duplicate <a:pPr> tags emitted by pptxgenjs@4.0.1 inside multi-run <a:p> paragraphs.
   for (const slidePath of Object.keys(zip.files).filter((p) =>
     /^ppt\/slides\/slide\d+\.xml$/.test(p)
   )) {
@@ -1169,7 +1246,7 @@ export async function exportDashboardToPptx(
     }
     let nextId = maxId + 1;
     let slideChanged = false;
-    const fixedSlideXml = slideXml.replace(
+    const fixedIdsXml = slideXml.replace(
       /(<p:cNvPr\b[^>]*\bid=")(\d+)(")/g,
       (full, prefix: string, idStr: string, suffix: string) => {
         const n = Number(idStr);
@@ -1181,6 +1258,23 @@ export async function exportDashboardToPptx(
         seenIds.add(replacementId);
         slideChanged = true;
         return `${prefix}${replacementId}${suffix}`;
+      }
+    );
+    const fixedSlideXml = fixedIdsXml.replace(
+      /<a:p\b[^>]*>[\s\S]*?<\/a:p>/g,
+      (paraXml) => {
+        let seenPPr = false;
+        return paraXml.replace(
+          /<a:pPr\b[^>]*>[\s\S]*?<\/a:pPr>|<a:pPr\b[^>]*\/>/g,
+          (pprTag) => {
+            if (!seenPPr) {
+              seenPPr = true;
+              return pprTag;
+            }
+            slideChanged = true;
+            return '';
+          }
+        );
       }
     );
     if (slideChanged) {
@@ -1418,6 +1512,16 @@ export async function exportDashboardToPptx(
         );
       }
     }
+
+    // Valid paragraph property cardinality (at most one <a:pPr> per <a:p>)
+    for (const pm of slideXml.matchAll(/<a:p\b[^>]*>[\s\S]*?<\/a:p>/g)) {
+      const pprCount = [...pm[0].matchAll(/<a:pPr\b/g)].length;
+      if (pprCount > 1) {
+        throw new Error(
+          `PPTX check failed: duplicate paragraph properties in ${slidePath}. Export cancelled.`
+        );
+      }
+    }
   }
 
   for (const pngPath of allZipPaths.filter(
@@ -1598,5 +1702,9 @@ export async function exportDashboardToPptx(
     fsMod.writeFileSync(fileName, new Uint8Array(finalBuffer));
   }
 
-  return summaryResult.warning ? { warning: summaryResult.warning } : undefined;
+  const combinedWarning = [summaryResult.warning, settlementWarning]
+    .filter((w): w is string => Boolean(w && w.trim()))
+    .join(' | ');
+
+  return combinedWarning ? { warning: combinedWarning } : undefined;
 }
