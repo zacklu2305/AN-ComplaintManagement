@@ -1723,6 +1723,9 @@ export function DashboardTab({
             ? chart2FinishesExcel.colorMap
             : settlementTypeColorMap
         }
+        charts12Rows={charts12Rows}
+        chart3Rows={chart3Rows}
+        availableYears={slicerOptions.years}
       />
 
       {/* Slicers Area */}

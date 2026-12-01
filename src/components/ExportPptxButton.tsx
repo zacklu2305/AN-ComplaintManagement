@@ -19,7 +19,10 @@ export function ExportPptxButton(props: ExportDashboardPptxParams) {
     setExporting(true);
     setErrorMsg(null);
     try {
-      await exportDashboardToPptx(props);
+      const result = await exportDashboardToPptx(props);
+      if (result?.warning) {
+        setErrorMsg(result.warning);
+      }
     } catch (err) {
       const reason =
         err instanceof Error && err.message.trim()

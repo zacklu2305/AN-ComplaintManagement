@@ -3,13 +3,21 @@ import type {
   AdhesivesChart2Data,
   FinishesChart2Data,
 } from '../components/DashboardTab';
-import type { DashboardSlicerState } from '../types';
+import type { DashboardSlicerState, ProcessedRow } from '../types';
 import { formatEur } from './dataProcessing';
+import {
+  SUMMARY_SLIDE_ENABLED,
+  SUMMARY_SLIDE_POSITION,
+  insertSummarySlideIfEnabled,
+  type SummarySlideInsertResult,
+} from './pptxSummarySlide';
 
 // ============================================================================
-// SAFETY SWITCH — set to false to hide Export PPTX everywhere
+// SAFETY SWITCHES
 // ============================================================================
 export const PPTX_EXPORT_ENABLED = true;
+export const KEEP_TITLE_SLIDE = true;
+export const REMOVE_DUPLICATE_CHART_SLIDES = true;
 
 // Exact 6-color brand palette for PPTX chart series (no '#' prefix for PptxGenJS)
 const PPTX_SERIES_PALETTE = [
@@ -173,6 +181,9 @@ export interface ExportDashboardPptxParams {
   regionColorMap: ReadonlyMap<string, string>;
   countryColorMap: ReadonlyMap<string, string>;
   settlementTypeColorMap: ReadonlyMap<string, string>;
+  charts12Rows?: ProcessedRow[];
+  chart3Rows?: ProcessedRow[];
+  availableYears?: number[];
 }
 
 function toHexByte(n: number): string {
@@ -276,7 +287,7 @@ function formatListSelection(values: string[]): string {
 
 export async function exportDashboardToPptx(
   params: ExportDashboardPptxParams
-): Promise<void> {
+): Promise<{ warning?: string } | void> {
   if (!PPTX_EXPORT_ENABLED) return;
 
   // Dynamically load pptxgenjs only when Export PPTX is clicked
@@ -366,7 +377,7 @@ export async function exportDashboardToPptx(
   // ============================================================================
   // SLIDE 1: Cover Slide
   // ============================================================================
-  {
+  if (KEEP_TITLE_SLIDE) {
     const slide = pptx.addSlide();
     slide.background = { color: 'FFFFFF' };
 
@@ -441,11 +452,22 @@ export async function exportDashboardToPptx(
     addFooter(slide);
   }
 
+  // When REMOVE_DUPLICATE_CHART_SLIDES is true (and summary slide is enabled),
+  // build the 3 single-chart slides on a scratch collector so their exact chart
+  // definitions feed the summary slide without adding duplicate slides to pptx.
+  const skipDuplicateChartSlides =
+    REMOVE_DUPLICATE_CHART_SLIDES && SUMMARY_SLIDE_ENABLED;
+  const chartSlidesTarget = skipDuplicateChartSlides ? new PptxGenJS() : pptx;
+  let chart1SlideRef: Slide;
+  let chart2SlideRef: Slide;
+  let chart3SlideRef: Slide;
+
   // ============================================================================
   // SLIDE 2: Chart 1 — Complaint in CRM YTD (clustered columns)
   // ============================================================================
   {
-    const slide = pptx.addSlide();
+    const slide = chartSlidesTarget.addSlide();
+    chart1SlideRef = slide;
     addSlideHeader(
       slide,
       UI_TEXT.charts.complaintsYtdTitle,
@@ -508,7 +530,8 @@ export async function exportDashboardToPptx(
   // SLIDE 3: Chart 2 — Settled Claim in CRM YTD (EUR, stacked columns + native data table)
   // ============================================================================
   {
-    const slide = pptx.addSlide();
+    const slide = chartSlidesTarget.addSlide();
+    chart2SlideRef = slide;
     addSlideHeader(slide, UI_TEXT.charts.settledClaimFinishesTitle);
 
     const addSettledClaimExcelChart = (
@@ -683,7 +706,8 @@ export async function exportDashboardToPptx(
   // Wood Adhesives: stacked (count data labels, NOT 100%)
   // ============================================================================
   {
-    const slide = pptx.addSlide();
+    const slide = chartSlidesTarget.addSlide();
+    chart3SlideRef = slide;
     addSlideHeader(
       slide,
       UI_TEXT.charts.agingOpenCasesTitle,
@@ -788,6 +812,18 @@ export async function exportDashboardToPptx(
         });
       }
     }
+  }
+
+  // Summary slide placed right after Title slide (Slide 2, or Slide 1 if no title)
+  // when duplicate single-chart slides are omitted.
+  let summaryResult: SummarySlideInsertResult = { inserted: false };
+  if (skipDuplicateChartSlides) {
+    summaryResult = await insertSummarySlideIfEnabled(pptx, params, {
+      chart1Slide: chart1SlideRef,
+      chart2Slide: chart2SlideRef,
+      chart3Slide: chart3SlideRef,
+      insertAtEnd: true,
+    });
   }
 
   // ============================================================================
@@ -1046,58 +1082,521 @@ export async function exportDashboardToPptx(
     }
   }
 
-  if (hasSlide3ExcelChart) {
-    // Pre-download verification of Slide 3 chart XML (lazy-loads JSZip only on click)
-    const buffer = (await pptx.write({
-      outputType: 'arraybuffer',
-    })) as ArrayBuffer;
-    const JSZipMod = await import('jszip');
-    const JSZip = JSZipMod.default;
-    const zip = await JSZip.loadAsync(buffer);
-
-    const slide3RelsXml = await zip
-      .file('ppt/slides/_rels/slide3.xml.rels')
-      ?.async('string');
-    if (!slide3RelsXml) {
-      throw new Error(
-        `${tabTitle} Chart 2 verification failed: slide 3 relationships not found. Export cancelled.`
-      );
-    }
-
-    const chartRelMatch = slide3RelsXml.match(
-      /<Relationship[^>]+Type="http:\/\/schemas\.openxmlformats\.org\/officeDocument\/2006\/relationships\/chart"[^>]+Target="([^"]+)"/
-    );
-    const chartRelMatchAlt = !chartRelMatch
-      ? slide3RelsXml.match(
-          /<Relationship[^>]+Target="([^"]+)"[^>]+Type="http:\/\/schemas\.openxmlformats\.org\/officeDocument\/2006\/relationships\/chart"/
-        )
-      : null;
-    const chartTarget = chartRelMatch?.[1] ?? chartRelMatchAlt?.[1];
-    if (!chartTarget) {
-      throw new Error(
-        `${tabTitle} Chart 2 verification failed: slide 3 chart reference not found. Export cancelled.`
-      );
-    }
-
-    const chartZipPath = chartTarget
-      .replace(/^\//, '')
-      .replace(/^\.\.\//, 'ppt/');
-    const slide3ChartXml = await zip.file(chartZipPath)?.async('string');
-    if (!slide3ChartXml) {
-      throw new Error(
-        `${tabTitle} Chart 2 verification failed: ${chartZipPath} missing from archive. Export cancelled.`
-      );
-    }
-
-    verifySettledClaimSlide3ChartXml(slide3ChartXml, tabTitle);
-
-    if (typeof document !== 'undefined') {
-      downloadPptxArrayBuffer(buffer, fileName);
-    } else {
-      await pptx.writeFile({ fileName });
-    }
-    return;
+  if (!skipDuplicateChartSlides) {
+    summaryResult = await insertSummarySlideIfEnabled(pptx, params, {
+      chart1Slide: chart1SlideRef,
+      chart2Slide: chart2SlideRef,
+      chart3Slide: chart3SlideRef,
+      targetPosition: KEEP_TITLE_SLIDE ? SUMMARY_SLIDE_POSITION : 1,
+    });
   }
 
-  await pptx.writeFile({ fileName });
+  // ============================================================================
+  // PRE-DOWNLOAD POST-PROCESSING & OOXML VERIFICATION (never downloads invalid files)
+  // ============================================================================
+  const rawBuffer = (await pptx.write({
+    outputType: 'arraybuffer',
+  })) as ArrayBuffer;
+
+  const JSZipMod = await import('jszip');
+  const JSZip = JSZipMod.default;
+  const zip = await JSZip.loadAsync(rawBuffer);
+
+  // Post-process 1: remove ghost slideMaster Override entries whose target part does not exist
+  let archiveModified = false;
+  const ctFile = zip.file('[Content_Types].xml');
+  if (ctFile) {
+    const ctXml = await ctFile.async('string');
+    const cleanedCtXml = ctXml.replace(
+      /<Override\b[^>]*PartName="(\/ppt\/slideMasters\/slideMaster\d+\.xml)"[^>]*\/>/g,
+      (fullMatch, partName: string) => {
+        const zipKey = partName.replace(/^\//, '');
+        if (!zip.file(zipKey)) {
+          archiveModified = true;
+          return '';
+        }
+        return fullMatch;
+      }
+    );
+    if (cleanedCtXml !== ctXml) {
+      zip.file('[Content_Types].xml', cleanedCtXml);
+    }
+  }
+
+  // Post-process 2: normalize empty numeric <c r="..."><v></v></c> cells inside embedded
+  // chart workbooks into true OOXML blank cells (<c r="..."/>) so no cell has empty <v></v> text.
+  const embeddedXlsxPaths = Object.keys(zip.files).filter(
+    (p) => p.startsWith('ppt/embeddings/') && p.endsWith('.xlsx')
+  );
+  for (const xlsxPath of embeddedXlsxPaths) {
+    const xlsxBytes = await zip.file(xlsxPath)!.async('uint8array');
+    const xlsxZip = await JSZip.loadAsync(xlsxBytes);
+    let xlsxModified = false;
+    for (const sheetPath of Object.keys(xlsxZip.files).filter(
+      (p) => p.startsWith('xl/worksheets/') && p.endsWith('.xml')
+    )) {
+      const sheetXml = await xlsxZip.file(sheetPath)!.async('string');
+      const cleanedSheetXml = sheetXml.replace(
+        /<c(\s+[^>]*?)><v><\/v><\/c>/g,
+        '<c$1/>'
+      );
+      if (cleanedSheetXml !== sheetXml) {
+        xlsxZip.file(sheetPath, cleanedSheetXml);
+        xlsxModified = true;
+      }
+    }
+    if (xlsxModified) {
+      const updatedXlsx = await xlsxZip.generateAsync({
+        type: 'uint8array',
+        compression: 'DEFLATE',
+      });
+      zip.file(xlsxPath, updatedXlsx);
+      archiveModified = true;
+    }
+  }
+
+  // Post-process 3: ensure every <p:cNvPr id="..."> on each slide has a unique ID
+  // (fixes pptxgenjs@4.0.1's addTable emitting colliding shape IDs on slides with headers/footers).
+  for (const slidePath of Object.keys(zip.files).filter((p) =>
+    /^ppt\/slides\/slide\d+\.xml$/.test(p)
+  )) {
+    const slideXml = await zip.file(slidePath)!.async('string');
+    const seenIds = new Set<number>();
+    let maxId = 0;
+    for (const m of slideXml.matchAll(/<p:cNvPr\b[^>]*\bid="(\d+)"/g)) {
+      const n = Number(m[1]);
+      if (n > maxId) maxId = n;
+    }
+    let nextId = maxId + 1;
+    let slideChanged = false;
+    const fixedSlideXml = slideXml.replace(
+      /(<p:cNvPr\b[^>]*\bid=")(\d+)(")/g,
+      (full, prefix: string, idStr: string, suffix: string) => {
+        const n = Number(idStr);
+        if (!seenIds.has(n)) {
+          seenIds.add(n);
+          return full;
+        }
+        const replacementId = nextId++;
+        seenIds.add(replacementId);
+        slideChanged = true;
+        return `${prefix}${replacementId}${suffix}`;
+      }
+    );
+    if (slideChanged) {
+      zip.file(slidePath, fixedSlideXml);
+      archiveModified = true;
+    }
+  }
+
+  const finalBuffer = archiveModified
+    ? ((await zip.generateAsync({
+        type: 'arraybuffer',
+        compression: 'DEFLATE',
+      })) as ArrayBuffer)
+    : rawBuffer;
+
+  // Verify the exact bytes that will be saved/downloaded
+  const verifiedZip = archiveModified ? await JSZip.loadAsync(finalBuffer) : zip;
+  const allZipPaths = Object.keys(verifiedZip.files).filter(
+    (p) => !verifiedZip.files[p].dir
+  );
+
+  const normalizeZipPath = (baseRelsPath: string, target: string): string => {
+    if (target.startsWith('/')) {
+      return target.slice(1);
+    }
+    const baseDir = baseRelsPath.replace(/(^|\/)_rels\/[^/]*\.rels$/, '$1');
+    const parts = `${baseDir}${target}`.split('/');
+    const resolved: string[] = [];
+    for (const part of parts) {
+      if (part === '..') resolved.pop();
+      else if (part && part !== '.') resolved.push(part);
+    }
+    return resolved.join('/');
+  };
+
+  const assertXmlWellFormed = (xml: string, partPath: string): void => {
+    if (
+      /&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)/.test(xml)
+    ) {
+      throw new Error(
+        `PPTX check failed: unescaped '&' in ${partPath}. Export cancelled.`
+      );
+    }
+    if (typeof DOMParser !== 'undefined') {
+      const doc = new DOMParser().parseFromString(xml, 'application/xml');
+      if (doc.getElementsByTagName('parsererror').length > 0) {
+        throw new Error(
+          `PPTX check failed: malformed XML in ${partPath}. Export cancelled.`
+        );
+      }
+    }
+  };
+
+  // Check 1: Every XML and .rels part in the PPTX is well-formed
+  for (const partPath of allZipPaths.filter(
+    (p) => p.endsWith('.xml') || p.endsWith('.rels')
+  )) {
+    const xml = await verifiedZip.file(partPath)!.async('string');
+    assertXmlWellFormed(xml, partPath);
+  }
+
+  // Check 2: [Content_Types].xml covers every chart and workbook and has no dead Overrides
+  const finalCtXml = await verifiedZip
+    .file('[Content_Types].xml')
+    ?.async('string');
+  if (!finalCtXml) {
+    throw new Error(
+      'PPTX check failed: [Content_Types].xml is missing. Export cancelled.'
+    );
+  }
+  const ctOverrides = new Set<string>();
+  for (const m of finalCtXml.matchAll(/<Override\b[^>]*PartName="([^"]+)"/g)) {
+    const normalized = m[1].replace(/^\//, '');
+    if (ctOverrides.has(normalized)) {
+      throw new Error(
+        `PPTX check failed: duplicate Content_Types override for ${normalized}. Export cancelled.`
+      );
+    }
+    ctOverrides.add(normalized);
+    if (!verifiedZip.file(normalized)) {
+      throw new Error(
+        `PPTX check failed: Content_Types references missing part ${normalized}. Export cancelled.`
+      );
+    }
+  }
+  const hasXlsxDefault =
+    /<Default\b[^>]*Extension="xlsx"/i.test(finalCtXml);
+
+  const chartPartsInZip = allZipPaths.filter(
+    (p) => /^ppt\/charts\/chart\d+\.xml$/.test(p)
+  );
+  for (const cp of chartPartsInZip) {
+    if (!ctOverrides.has(cp)) {
+      throw new Error(
+        `PPTX check failed: Content_Types missing chart part ${cp}. Export cancelled.`
+      );
+    }
+  }
+  const workbookPartsInZip = allZipPaths.filter(
+    (p) => p.startsWith('ppt/embeddings/') && p.endsWith('.xlsx')
+  );
+  for (const wp of workbookPartsInZip) {
+    if (!hasXlsxDefault && !ctOverrides.has(wp)) {
+      throw new Error(
+        `PPTX check failed: Content_Types missing workbook part ${wp}. Export cancelled.`
+      );
+    }
+  }
+
+  // Check 3: Every relationship target exists; no duplicate chart or workbook references
+  const chartClaimedBy = new Map<string, string>();
+  const workbookClaimedBy = new Map<string, string>();
+  const slideChartRels = new Map<number, string[]>();
+
+  for (const relsPath of allZipPaths.filter((p) => p.endsWith('.rels'))) {
+    const relsXml = await verifiedZip.file(relsPath)!.async('string');
+    const seenIds = new Set<string>();
+    const slideMatch = /^ppt\/slides\/_rels\/slide(\d+)\.xml\.rels$/.exec(
+      relsPath
+    );
+    const slideNum = slideMatch ? Number(slideMatch[1]) : null;
+    const chartTargetsForSlide: string[] = [];
+
+    for (const tagMatch of relsXml.matchAll(/<Relationship\b[^>]+>/g)) {
+      const tag = tagMatch[0];
+      const id = tag.match(/Id="([^"]+)"/)?.[1];
+      const target = tag.match(/Target="([^"]+)"/)?.[1];
+      const type = tag.match(/Type="([^"]+)"/)?.[1] ?? '';
+      const targetMode = tag.match(/TargetMode="([^"]+)"/)?.[1];
+
+      if (id) {
+        if (seenIds.has(id)) {
+          throw new Error(
+            `PPTX check failed: duplicate relationship ID ${id} in ${relsPath}. Export cancelled.`
+          );
+        }
+        seenIds.add(id);
+      }
+      if (!target || targetMode === 'External') continue;
+
+      const resolved = normalizeZipPath(relsPath, target);
+      if (!verifiedZip.file(resolved)) {
+        throw new Error(
+          `PPTX check failed: broken relationship target ${target} in ${relsPath}. Export cancelled.`
+        );
+      }
+
+      if (type.endsWith('/chart')) {
+        if (chartClaimedBy.has(resolved)) {
+          throw new Error(
+            `PPTX check failed: chart part ${resolved} referenced more than once. Export cancelled.`
+          );
+        }
+        chartClaimedBy.set(resolved, relsPath);
+        chartTargetsForSlide.push(resolved);
+      }
+
+      if (
+        resolved.startsWith('ppt/embeddings/') &&
+        resolved.endsWith('.xlsx')
+      ) {
+        if (workbookClaimedBy.has(resolved)) {
+          throw new Error(
+            `PPTX check failed: embedded workbook ${resolved} referenced more than once. Export cancelled.`
+          );
+        }
+        workbookClaimedBy.set(resolved, relsPath);
+      }
+    }
+
+    if (slideNum !== null) {
+      slideChartRels.set(slideNum, chartTargetsForSlide);
+    }
+  }
+
+  // Check 4: Per-slide shape ID uniqueness, shadow/corner/autofit validity, and valid PNG media
+  for (const slidePath of allZipPaths.filter((p) =>
+    /^ppt\/slides\/slide\d+\.xml$/.test(p)
+  )) {
+    const slideXml = await verifiedZip.file(slidePath)!.async('string');
+
+    // Unique shape IDs per slide
+    const shapeIds = new Set<string>();
+    for (const m of slideXml.matchAll(/<p:cNvPr\b[^>]*id="([^"]+)"/g)) {
+      if (shapeIds.has(m[1])) {
+        throw new Error(
+          `PPTX check failed: duplicate shape id ${m[1]} in ${slidePath}. Export cancelled.`
+        );
+      }
+      shapeIds.add(m[1]);
+    }
+
+    // Valid rounded rectangle corner adjust values (0..50000)
+    for (const m of slideXml.matchAll(
+      /<a:gd\b[^>]*name="adj"[^>]*fmla="val\s+([^"]+)"/g
+    )) {
+      const valStr = m[1].trim();
+      const valNum = Number(valStr);
+      if (!/^\d+$/.test(valStr) || valNum < 0 || valNum > 50000) {
+        throw new Error(
+          `PPTX check failed: invalid rounded corner value (${valStr}) in ${slidePath}. Export cancelled.`
+        );
+      }
+    }
+
+    // Valid outer shadow values (plain non-negative integers in OOXML ranges, no scientific notation)
+    for (const m of slideXml.matchAll(
+      /<a:outerShdw\b([^>]*)>([\s\S]*?)<\/a:outerShdw>/g
+    )) {
+      const attrs = m[1];
+      const inner = m[2];
+      const blurStr = attrs.match(/\bblurRad="([^"]+)"/)?.[1];
+      const distStr = attrs.match(/\bdist="([^"]+)"/)?.[1];
+      const dirStr = attrs.match(/\bdir="([^"]+)"/)?.[1];
+      const alphaStr = inner.match(/<a:alpha\b[^>]*val="([^"]+)"/)?.[1];
+      const isValidInt = (s: string | undefined, max: number) =>
+        s === undefined || (/^\d+$/.test(s) && Number(s) <= max);
+      if (
+        !isValidInt(blurStr, 2147483647) ||
+        !isValidInt(distStr, 2147483647) ||
+        !isValidInt(dirStr, 21599999) ||
+        !isValidInt(alphaStr, 100000)
+      ) {
+        throw new Error(
+          `PPTX check failed: invalid shadow attributes in ${slidePath}. Export cancelled.`
+        );
+      }
+    }
+
+    // Valid shrink-to-fit elements
+    for (const m of slideXml.matchAll(/<a:normAutofit\b[^>]*>/g)) {
+      if (/NaN|undefined|null/i.test(m[0])) {
+        throw new Error(
+          `PPTX check failed: invalid shrink-to-fit element in ${slidePath}. Export cancelled.`
+        );
+      }
+    }
+  }
+
+  for (const pngPath of allZipPaths.filter(
+    (p) => p.startsWith('ppt/media/') && p.toLowerCase().endsWith('.png')
+  )) {
+    const bytes = await verifiedZip.file(pngPath)!.async('uint8array');
+    const isPng =
+      bytes.length >= 24 &&
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a;
+    if (!isPng) {
+      throw new Error(
+        `PPTX check failed: invalid PNG image data in ${pngPath}. Export cancelled.`
+      );
+    }
+  }
+
+  // Check 5: Settled Claim <c:dTable> exists ONLY on the Settled Claim chart(s)
+  // found via slide relationships, placed after the last axis and before spPr/extLst
+  const expectedSettledChartPaths = new Set<string>();
+  if (hasSlide3ExcelChart) {
+    if (summaryResult.inserted && summaryResult.slideNumber !== undefined) {
+      const sTargets = slideChartRels.get(summaryResult.slideNumber) ?? [];
+      if (!summaryResult.settledClaimChartTarget) {
+        throw new Error(
+          `${tabTitle} Chart 2 verification failed: summary slide Settled Claim relationship missing. Export cancelled.`
+        );
+      }
+      const wantedPath = normalizeZipPath(
+        `ppt/slides/_rels/slide${summaryResult.slideNumber}.xml.rels`,
+        summaryResult.settledClaimChartTarget
+      );
+      if (!sTargets.includes(wantedPath)) {
+        throw new Error(
+          `${tabTitle} Chart 2 verification failed: summary slide Settled Claim chart not linked in slide ${summaryResult.slideNumber} relationships. Export cancelled.`
+        );
+      }
+      expectedSettledChartPaths.add(wantedPath);
+    }
+
+    if (!skipDuplicateChartSlides) {
+      const baseSettledSlideNum = KEEP_TITLE_SLIDE ? 3 : 2;
+      const standaloneSettledSlideNum =
+        summaryResult.inserted &&
+        summaryResult.slideNumber !== undefined &&
+        summaryResult.slideNumber <= baseSettledSlideNum
+          ? baseSettledSlideNum + 1
+          : baseSettledSlideNum;
+      const standaloneTargets =
+        slideChartRels.get(standaloneSettledSlideNum) ?? [];
+      if (standaloneTargets.length !== 1) {
+        throw new Error(
+          `${tabTitle} Chart 2 verification failed: slide ${standaloneSettledSlideNum} chart relationship missing. Export cancelled.`
+        );
+      }
+      expectedSettledChartPaths.add(standaloneTargets[0]);
+    }
+  }
+
+  for (const chartPath of chartPartsInZip) {
+    const chartXml = await verifiedZip.file(chartPath)!.async('string');
+
+    // No empty, NaN, undefined or literal null values in any chart cache
+    for (const vMatch of chartXml.matchAll(/<c:v>([\s\S]*?)<\/c:v>/g)) {
+      const val = vMatch[1].trim();
+      if (
+        val === '' ||
+        val === 'NaN' ||
+        val === 'undefined' ||
+        val === 'null'
+      ) {
+        throw new Error(
+          `PPTX check failed: invalid chart value "${val}" in ${chartPath}. Export cancelled.`
+        );
+      }
+    }
+    if (/\bNaN\b|\bundefined\b/.test(chartXml)) {
+      throw new Error(
+        `PPTX check failed: invalid numeric token in ${chartPath}. Export cancelled.`
+      );
+    }
+
+    const dTableMatches = [...chartXml.matchAll(/<c:dTable\b/g)];
+    if (expectedSettledChartPaths.has(chartPath)) {
+      if (dTableMatches.length !== 1) {
+        throw new Error(
+          `${tabTitle} Chart 2 verification failed: expected exactly 1 c:dTable in ${chartPath}, found ${dTableMatches.length}. Export cancelled.`
+        );
+      }
+      verifySettledClaimSlide3ChartXml(chartXml, tabTitle);
+
+      // Verify OOXML plotArea element order: after last axis, before plotArea spPr and extLst
+      const plotArea =
+        chartXml.match(/<c:plotArea\b[^>]*>([\s\S]*?)<\/c:plotArea>/)?.[1] ?? '';
+      const dTablePos = plotArea.indexOf('<c:dTable');
+      const dTableEnd = plotArea.indexOf('</c:dTable>');
+      const lastAxisEnd = Math.max(
+        plotArea.lastIndexOf('</c:valAx>'),
+        plotArea.lastIndexOf('</c:catAx>'),
+        plotArea.lastIndexOf('</c:dateAx>'),
+        plotArea.lastIndexOf('</c:serAx>')
+      );
+      if (dTablePos === -1 || lastAxisEnd === -1 || dTablePos < lastAxisEnd) {
+        throw new Error(
+          `${tabTitle} Chart 2 verification failed: c:dTable placed before axis in ${chartPath}. Export cancelled.`
+        );
+      }
+      const afterLastAxis = plotArea.slice(lastAxisEnd);
+      const dTableRelPos = afterLastAxis.indexOf('<c:dTable');
+      const dTableRelEnd = afterLastAxis.indexOf('</c:dTable>');
+      const afterDTable =
+        dTableRelEnd !== -1 ? afterLastAxis.slice(dTableRelEnd) : '';
+      const spPrBeforeDTable = afterLastAxis
+        .slice(0, dTableRelPos)
+        .includes('<c:spPr');
+      const extLstBeforeDTable = afterLastAxis
+        .slice(0, dTableRelPos)
+        .includes('<c:extLst');
+      if (
+        dTableEnd === -1 ||
+        spPrBeforeDTable ||
+        extLstBeforeDTable ||
+        afterDTable.includes('</c:valAx>') ||
+        afterDTable.includes('</c:catAx>')
+      ) {
+        throw new Error(
+          `${tabTitle} Chart 2 verification failed: c:dTable out of OOXML plotArea order in ${chartPath}. Export cancelled.`
+        );
+      }
+    } else if (dTableMatches.length > 0) {
+      throw new Error(
+        `PPTX check failed: unexpected c:dTable in non-Settled-Claim chart ${chartPath}. Export cancelled.`
+      );
+    }
+  }
+
+  // Check 6: Embedded workbook XMLs are well-formed with no NaN/undefined/null/empty <v> cells
+  for (const wp of workbookPartsInZip) {
+    const xlsxBytes = await verifiedZip.file(wp)!.async('uint8array');
+    const xlsxZip = await JSZip.loadAsync(xlsxBytes);
+    for (const innerPath of Object.keys(xlsxZip.files).filter(
+      (p) => !xlsxZip.files[p].dir && (p.endsWith('.xml') || p.endsWith('.rels'))
+    )) {
+      const innerXml = await xlsxZip.file(innerPath)!.async('string');
+      assertXmlWellFormed(innerXml, `${wp}!${innerPath}`);
+      if (innerPath.startsWith('xl/worksheets/')) {
+        for (const vm of innerXml.matchAll(/<v>([\s\S]*?)<\/v>/g)) {
+          const val = vm[1].trim();
+          if (
+            val === '' ||
+            val === 'NaN' ||
+            val === 'undefined' ||
+            val === 'null'
+          ) {
+            throw new Error(
+              `PPTX check failed: invalid workbook cell value "${val}" in ${wp}!${innerPath}. Export cancelled.`
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // Write/download the exact verified buffer (never calls pptx.write() a second time)
+  if (typeof document !== 'undefined') {
+    downloadPptxArrayBuffer(finalBuffer, fileName);
+  } else {
+    const nodeFsSpecifier = ['node', 'fs'].join(':');
+    const fsMod = (await import(/* @vite-ignore */ nodeFsSpecifier)) as {
+      writeFileSync: (path: string, data: Uint8Array) => void;
+    };
+    fsMod.writeFileSync(fileName, new Uint8Array(finalBuffer));
+  }
+
+  return summaryResult.warning ? { warning: summaryResult.warning } : undefined;
 }
