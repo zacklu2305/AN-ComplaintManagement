@@ -11,6 +11,8 @@ export const SUMMARY_SLIDE_POSITION = 2;
 export const SUMMARY_SHOW_CASE_CLOSED = false;
 export const SUMMARY_SHOW_LOGO = true;
 export const SUMMARY_SIMPLE_STYLE = false;
+export const REPORT_CHART_CLEAN = true;
+export const REPORT_AGES_SHOW_COUNT = true;
 
 // ============================================================================
 // CONSTANTS & COLORS (chart palette & exact layout specs, inches, 16:9 wide)
@@ -60,6 +62,7 @@ interface InternalSlideLike {
     opts: Record<string, unknown>;
     Target?: string;
   }[];
+  _slideObjects?: unknown[];
 }
 
 interface InternalPptxLike {
@@ -447,6 +450,90 @@ function filterOutCaseClosedFromChart3(chartDef: ClonedChartDef): ClonedChartDef
   };
 }
 
+function applyReportCleanStyle(chartDef: ClonedChartDef): ClonedChartDef {
+  return {
+    ...chartDef,
+    opts: {
+      ...chartDef.opts,
+      // Remove all horizontal and vertical gridlines
+      valGridLine: { style: 'none' },
+      catGridLine: { style: 'none' },
+      // Hide value axis completely (no numbers, no line, no ticks, no title)
+      valAxisHidden: true,
+      valAxisLineShow: false,
+      valAxisMajorTickMark: 'none',
+      valAxisMinorTickMark: 'none',
+      showValAxisTitle: false,
+      // Keep category axis labels and baseline line intact
+      catAxisLineShow: true,
+    },
+  };
+}
+
+function applyReportAgesCountLabels(
+  chartDef: ClonedChartDef,
+  params: ExportDashboardPptxParams
+): ClonedChartDef {
+  const isPercentStacked = chartDef.opts.barGrouping === 'percentStacked';
+  if (!isPercentStacked) {
+    // Non-percent-stacked Ages chart (e.g. Wood Adhesives) already uses raw counts;
+    // keep white bold count labels with 0 hidden.
+    return {
+      ...chartDef,
+      opts: {
+        ...chartDef.opts,
+        dataLabelColor: 'FFFFFF',
+        dataLabelFontBold: true,
+        dataLabelFormatCode: '#,##0;-#,##0;""',
+      },
+    };
+  }
+
+  // Build label -> source index lookup from params.chart3.data so filtered buckets
+  // (e.g. Case Closed hidden when SUMMARY_SHOW_CASE_CLOSED is false) align exactly.
+  const indexByBucket = new Map<string, number>();
+  params.chart3.data.forEach((row, idx) => {
+    indexByBucket.set(String(row.label ?? ''), idx);
+  });
+
+  const countData = chartDef.data.map((ser) => {
+    const rawCounts = params.chart3.countArraysBySeries[ser.name];
+    if (!Array.isArray(rawCounts)) {
+      throw new Error(`raw counts unavailable for series "${ser.name}"`);
+    }
+    const values = ser.labels.map((bucketLabel) => {
+      const srcIdx = indexByBucket.get(bucketLabel);
+      if (srcIdx === undefined || srcIdx >= rawCounts.length) {
+        throw new Error(`raw count missing for bucket "${bucketLabel}"`);
+      }
+      const n = Number(rawCounts[srcIdx]);
+      if (!Number.isFinite(n)) {
+        throw new Error(`invalid raw count for bucket "${bucketLabel}"`);
+      }
+      return Math.round(n);
+    });
+    return {
+      name: ser.name,
+      labels: [...ser.labels],
+      values,
+    };
+  });
+
+  return {
+    ...chartDef,
+    data: countData,
+    opts: {
+      ...chartDef.opts,
+      barGrouping: 'percentStacked',
+      showValue: true,
+      dataLabelPosition: 'ctr',
+      dataLabelColor: 'FFFFFF',
+      dataLabelFontBold: true,
+      dataLabelFormatCode: '#,##0;-#,##0;""',
+    },
+  };
+}
+
 function addWrappedExistingChart(
   targetSlide: PptxGenJS.Slide,
   chartDef: ClonedChartDef | null,
@@ -482,6 +569,39 @@ function addWrappedExistingChart(
   const addedRel =
     internalSlide._relsChart?.[internalSlide._relsChart.length - 1];
   return addedRel?.Target;
+}
+
+function addStyledSummaryChartWithFallback(
+  targetSlide: PptxGenJS.Slide,
+  baseDef: ClonedChartDef | null,
+  rect: { x: number; y: number; w: number; h: number },
+  chartDisplayName: string,
+  styleTransform: (def: ClonedChartDef) => ClonedChartDef,
+  warnings: string[]
+): string | undefined {
+  if (!baseDef || baseDef.data.length === 0) {
+    return addWrappedExistingChart(targetSlide, baseDef, rect);
+  }
+  const internalSlide = targetSlide as unknown as InternalSlideLike;
+  const relsLenBefore = internalSlide._relsChart?.length ?? 0;
+  const objsLenBefore = internalSlide._slideObjects?.length ?? 0;
+  try {
+    const styledDef = styleTransform(baseDef);
+    return addWrappedExistingChart(targetSlide, styledDef, rect);
+  } catch (err) {
+    if (Array.isArray(internalSlide._relsChart)) {
+      internalSlide._relsChart.length = relsLenBefore;
+    }
+    if (Array.isArray(internalSlide._slideObjects)) {
+      internalSlide._slideObjects.length = objsLenBefore;
+    }
+    const reason =
+      err instanceof Error && err.message.trim()
+        ? err.message.trim()
+        : 'styling error';
+    warnings.push(`Chart style skipped: ${chartDisplayName}, ${reason}`);
+    return addWrappedExistingChart(targetSlide, baseDef, rect);
+  }
 }
 
 // ============================================================================
@@ -1053,20 +1173,47 @@ export async function insertSummarySlideIfEnabled(
       };
     };
 
+    const chartStyleWarnings: string[] = [];
+
     // Chart 1 (Complaint chart): card x 4.36, y 0.54, w 8.8, h 2.73
     const chart1Rect = addChartCardFrame(4.36, 0.54, 8.8, 2.73, chart1Title);
-    addWrappedExistingChart(slide, chart1Def, chart1Rect);
+    addStyledSummaryChartWithFallback(
+      slide,
+      chart1Def,
+      chart1Rect,
+      chart1Title,
+      (def) => (REPORT_CHART_CLEAN ? applyReportCleanStyle(def) : def),
+      chartStyleWarnings
+    );
 
     // Chart 3 (Ages of Open Case in Days): card x 0.18, y 3.38, w 4.07, h 3.5
     const chart3Rect = addChartCardFrame(0.18, 3.38, 4.07, 3.5, chart3Title);
-    addWrappedExistingChart(slide, chart3Def, chart3Rect);
+    addStyledSummaryChartWithFallback(
+      slide,
+      chart3Def,
+      chart3Rect,
+      chart3Title,
+      (def) => {
+        let styled = REPORT_AGES_SHOW_COUNT
+          ? applyReportAgesCountLabels(def, params)
+          : def;
+        if (REPORT_CHART_CLEAN) {
+          styled = applyReportCleanStyle(styled);
+        }
+        return styled;
+      },
+      chartStyleWarnings
+    );
 
     // Chart 2 (Settled Claim chart with its data table): card x 4.36, y 3.38, w 8.8, h 3.5
     const chart2Rect = addChartCardFrame(4.36, 3.38, 8.8, 3.5, chart2Title);
-    const settledClaimChartTarget = addWrappedExistingChart(
+    const settledClaimChartTarget = addStyledSummaryChartWithFallback(
       slide,
       chart2Def,
-      chart2Rect
+      chart2Rect,
+      chart2Title,
+      (def) => (REPORT_CHART_CLEAN ? applyReportCleanStyle(def) : def),
+      chartStyleWarnings
     );
 
     // ------------------------------------------------------------------------
@@ -1162,6 +1309,10 @@ export async function insertSummarySlideIfEnabled(
       inserted: true,
       slideNumber: finalSlideNumber,
       settledClaimChartTarget,
+      warning:
+        chartStyleWarnings.length > 0
+          ? chartStyleWarnings.join(' | ')
+          : undefined,
     };
   } catch (err) {
     // Atomic rollback: remove any partially built summary slide so remaining slides export intact
