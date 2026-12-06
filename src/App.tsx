@@ -1,3 +1,4 @@
+// Author: Zack Lu
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, RefreshCw } from 'lucide-react';
 import { SETTINGS, UI_TEXT } from './config';
